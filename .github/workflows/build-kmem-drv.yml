@@ -47,6 +47,8 @@ jobs:
           cd "$RUNNER_TEMP/kernel"
           cp "$GITHUB_WORKSPACE/kernel_driver/kernel.config" .config
           scripts/config --disable WERROR
+          scripts/config --disable TRIM_UNUSED_KSYMS
+          scripts/config --set-str UNUSED_KSYMS_WHITELIST ""
           scripts/config --disable DEBUG_INFO_BTF
           scripts/config --disable DEBUG_INFO_BTF_MODULES
           scripts/config --disable MODULE_SIG_ALL
@@ -55,6 +57,7 @@ jobs:
           scripts/config --set-str SYSTEM_REVOCATION_KEYS ""
           scripts/config --disable LOCALVERSION_AUTO
           scripts/config --set-str LOCALVERSION "-android14-11-g6ab8c9a86a33-ab14396278"
+          sed -i 's/^SUBLEVEL = .*/SUBLEVEL = 138/' Makefile
           make ARCH=arm64 LLVM=-17 olddefconfig
           make -j"$(nproc)" ARCH=arm64 LLVM=-17 modules_prepare
           make -j"$(nproc)" ARCH=arm64 LLVM=-17 vmlinux
