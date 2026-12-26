@@ -35,10 +35,10 @@ jobs:
           cd "$RUNNER_TEMP/kernel"
           git init
           git remote add origin https://android.googlesource.com/kernel/common
-          if git fetch --depth=1 origin 6ab8c9a86a33; then
-            git checkout FETCH_HEAD
+          git fetch --depth=200 origin deprecated/android14-6.1-2025-06
+          if git cat-file -e 6ab8c9a86a33^{commit} 2>/dev/null; then
+            git checkout 6ab8c9a86a33
           else
-            git fetch --depth=1 origin android14-6.1
             git checkout FETCH_HEAD
           fi
 
