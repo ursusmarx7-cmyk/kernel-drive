@@ -1,0 +1,17 @@
+build/
+out/
+*.ko
+*.o
+*.mod*
+*.cmd
+*.symvers
+*.order
+*.zip
+Dump1/
+6.1.sh
+kernel_driver/boot.img
+kernel_driver/Image
+kernel_driver/kallsyms.txt
+kernel_driver/kernel_config.gz
+AndroidSurfaceImgui/
+KittyMemoryEx/

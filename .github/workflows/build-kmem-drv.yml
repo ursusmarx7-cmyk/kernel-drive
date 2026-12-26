@@ -1,0 +1,83 @@
+name: Build kmem_drv.ko (Android 14 GKI 6.1.138)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'kernel_driver/**'
+      - '.github/workflows/build-kmem-drv.yml'
+
+jobs:
+  build-ko:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Maximize runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install kernel build dependencies & Clang 17
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison flex libssl-dev libelf-dev dwarves \
+            python3 git curl cpio xz-utils \
+            clang-17 lld-17 llvm-17
+          sudo ln -sf /usr/bin/clang-17 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/ld.lld-17 /usr/local/bin/ld.lld
+          sudo ln -sf /usr/bin/llvm-ar-17 /usr/local/bin/llvm-ar
+          sudo ln -sf /usr/bin/llvm-nm-17 /usr/local/bin/llvm-nm
+          sudo ln -sf /usr/bin/llvm-objcopy-17 /usr/local/bin/llvm-objcopy
+          sudo ln -sf /usr/bin/llvm-objdump-17 /usr/local/bin/llvm-objdump
+          sudo ln -sf /usr/bin/llvm-strip-17 /usr/local/bin/llvm-strip
+          clang --version
+
+      - name: Fetch Android Common Kernel (6.1.138 / commit 6ab8c9a86a33)
+        run: |
+          mkdir -p "$RUNNER_TEMP/kernel"
+          cd "$RUNNER_TEMP/kernel"
+          git init
+          git remote add origin https://android.googlesource.com/kernel/common
+          if git fetch --depth=1 origin 6ab8c9a86a33; then
+            git checkout FETCH_HEAD
+          else
+            git fetch --depth=1 origin android14-6.1
+            git checkout FETCH_HEAD
+          fi
+
+      - name: Configure kernel & prepare Module.symvers
+        run: |
+          cd "$RUNNER_TEMP/kernel"
+          cp "$GITHUB_WORKSPACE/kernel_driver/kernel.config" .config
+          # Avoid missing local signing key / trusted key files during out-of-tree build
+          scripts/config --disable MODULE_SIG_ALL
+          scripts/config --set-str MODULE_SIG_KEY ""
+          scripts/config --set-str SYSTEM_TRUSTED_KEYS ""
+          scripts/config --set-str SYSTEM_REVOCATION_KEYS ""
+          # Keep exact localversion suffix from running kernel if needed
+          make ARCH=arm64 LLVM=1 olddefconfig
+          make -j"$(nproc)" ARCH=arm64 LLVM=1 modules_prepare
+          # Build vmlinux + Module.symvers so CONFIG_MODVERSIONS CRCs are generated
+          make -j"$(nproc)" ARCH=arm64 LLVM=1 vmlinux modules
+
+      - name: Build kmem_drv.ko
+        run: |
+          make -C "$RUNNER_TEMP/kernel" \
+            M="$GITHUB_WORKSPACE/kernel_driver/src" \
+            ARCH=arm64 \
+            LLVM=1 \
+            KBUILD_MODPOST_WARN=1 \
+            modules
+          ls -lh "$GITHUB_WORKSPACE/kernel_driver/src/kmem_drv.ko"
+          modinfo "$GITHUB_WORKSPACE/kernel_driver/src/kmem_drv.ko" || true
+
+      - name: Upload kmem_drv.ko artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kmem_drv-ko
+          path: kernel_driver/src/kmem_drv.ko
+          if-no-files-found: error
