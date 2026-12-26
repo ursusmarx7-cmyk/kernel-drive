@@ -80,7 +80,7 @@ static ssize_t read_process_memory(struct task_struct *task, uint64_t addr,
     if (!mm)
         return -ESRCH;
 
-    ret = access_process_vm(task, (unsigned long)addr, kbuf, size, 0 /*read*/);
+    ret = access_process_vm(task, (unsigned long)addr, kbuf, size, FOLL_FORCE);
     mmput(mm);
     return ret;
 }
@@ -99,7 +99,7 @@ static ssize_t write_process_memory(struct task_struct *task, uint64_t addr,
         return -ESRCH;
 
     ret = access_process_vm(task, (unsigned long)addr, kbuf, size,
-                            FOLL_WRITE /*write*/);
+                            FOLL_FORCE | FOLL_WRITE);
     mmput(mm);
     return ret;
 }
