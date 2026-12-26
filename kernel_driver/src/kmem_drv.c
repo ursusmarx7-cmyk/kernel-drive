@@ -22,14 +22,19 @@
 #include <linux/slab.h>
 #include <linux/mm.h>
 #include <linux/sched.h>
+#include <linux/sched/signal.h>
+#include <linux/sched/mm.h>
 #include <linux/pid.h>
+#include <linux/dcache.h>
 #include <linux/version.h>
 
 // Shared with userspace (keep in sync with kmem_drv.h)
-#define KMEM_DEVICE_NAME "kmem_drv"
-#define KMEM_MAGIC       'K'
-#define KMEM_IOCTL_READ  _IOWR(KMEM_MAGIC, 1, struct KmemReadReq)
-#define KMEM_IOCTL_WRITE _IOWR(KMEM_MAGIC, 2, struct KmemWriteReq)
+#define KMEM_DEVICE_NAME        "kmem_drv"
+#define KMEM_MAGIC              'K'
+#define KMEM_IOCTL_READ         _IOWR(KMEM_MAGIC, 1, struct KmemReadReq)
+#define KMEM_IOCTL_WRITE        _IOWR(KMEM_MAGIC, 2, struct KmemWriteReq)
+#define KMEM_IOCTL_FIND_PID     _IOWR(KMEM_MAGIC, 3, struct KmemFindPidReq)
+#define KMEM_IOCTL_GET_MOD_BASE _IOWR(KMEM_MAGIC, 4, struct KmemModBaseReq)
 
 #pragma pack(push, 1)
 struct KmemReadReq {
@@ -46,6 +51,18 @@ struct KmemWriteReq {
     uint64_t buf;        // userspace buffer pointer (input)
     uint64_t size;
     int      result;
+};
+
+struct KmemFindPidReq {
+    char     name[128];
+    int      pid;
+};
+
+struct KmemModBaseReq {
+    int      pid;
+    char     name[128];
+    uint64_t base;
+    uint64_t size;
 };
 #pragma pack(pop)
 
@@ -111,6 +128,7 @@ static long kmem_ioctl(struct file *file, unsigned int cmd, unsigned long arg) {
     case KMEM_IOCTL_READ: {
         struct KmemReadReq req;
         struct task_struct *task;
+        uint8_t stack_buf[256];
         void *kbuf;
         ssize_t bytes;
 
@@ -127,10 +145,14 @@ static long kmem_ioctl(struct file *file, unsigned int cmd, unsigned long arg) {
             return -ESRCH;
         }
 
-        kbuf = kmalloc(req.size, GFP_KERNEL);
-        if (!kbuf) {
-            put_task_struct(task);
-            return -ENOMEM;
+        if (req.size <= sizeof(stack_buf)) {
+            kbuf = stack_buf;
+        } else {
+            kbuf = kmalloc(req.size, GFP_KERNEL);
+            if (!kbuf) {
+                put_task_struct(task);
+                return -ENOMEM;
+            }
         }
 
         bytes = read_process_memory(task, req.addr, kbuf, (size_t)req.size);
@@ -138,11 +160,11 @@ static long kmem_ioctl(struct file *file, unsigned int cmd, unsigned long arg) {
 
         if (bytes > 0) {
             if (copy_to_user((void __user *)req.buf, kbuf, bytes)) {
-                kfree(kbuf);
+                if (kbuf != stack_buf) kfree(kbuf);
                 return -EFAULT;
             }
         }
-        kfree(kbuf);
+        if (kbuf != stack_buf) kfree(kbuf);
 
         req.result = (int)bytes;
         if (copy_to_user((void __user *)arg, &req, sizeof(req)))
@@ -184,6 +206,115 @@ static long kmem_ioctl(struct file *file, unsigned int cmd, unsigned long arg) {
         kfree(kbuf);
 
         req.result = (int)bytes;
+        if (copy_to_user((void __user *)arg, &req, sizeof(req)))
+            return -EFAULT;
+        return 0;
+    }
+
+    case KMEM_IOCTL_FIND_PID: {
+        struct KmemFindPidReq req;
+        struct task_struct *p;
+        int found_pid = -1;
+
+        if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+            return -EFAULT;
+        req.name[sizeof(req.name) - 1] = '\0';
+        if (req.name[0] == '\0')
+            return -EINVAL;
+
+        rcu_read_lock();
+        for_each_process(p) {
+            if (p->tgid != p->pid)
+                continue;
+            if (strcmp(p->comm, req.name) == 0) {
+                found_pid = p->tgid;
+                break;
+            }
+            if (p->mm && p->mm->arg_start && p->mm->arg_end > p->mm->arg_start) {
+                unsigned long arg_len = p->mm->arg_end - p->mm->arg_start;
+                char cmdline[128];
+                size_t to_read = arg_len < sizeof(cmdline) - 1 ? arg_len : sizeof(cmdline) - 1;
+                if (to_read > 0) {
+                    get_task_struct(p);
+                    rcu_read_unlock();
+                    {
+                        struct mm_struct *mm = get_task_mm(p);
+                        if (mm) {
+                            ssize_t n = access_process_vm(p, p->mm->arg_start, cmdline, to_read, FOLL_FORCE);
+                            mmput(mm);
+                            if (n > 0) {
+                                cmdline[n] = '\0';
+                                if (strcmp(cmdline, req.name) == 0) {
+                                    found_pid = p->tgid;
+                                }
+                            }
+                        }
+                    }
+                    if (found_pid > 0) {
+                        put_task_struct(p);
+                        goto found_pid_done;
+                    }
+                    rcu_read_lock();
+                    put_task_struct(p);
+                }
+            }
+        }
+        rcu_read_unlock();
+
+found_pid_done:
+        req.pid = found_pid;
+        if (copy_to_user((void __user *)arg, &req, sizeof(req)))
+            return -EFAULT;
+        return 0;
+    }
+
+    case KMEM_IOCTL_GET_MOD_BASE: {
+        struct KmemModBaseReq req;
+        struct task_struct *task;
+        struct mm_struct *mm;
+        struct vm_area_struct *vma;
+        uint64_t base = 0;
+        uint64_t max_end = 0;
+        char path_buf[512];
+
+        if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+            return -EFAULT;
+        req.name[sizeof(req.name) - 1] = '\0';
+        if (req.name[0] == '\0' || req.pid <= 0)
+            return -EINVAL;
+
+        task = get_task_by_pid((pid_t)req.pid);
+        if (!task)
+            return -ESRCH;
+
+        mm = get_task_mm(task);
+        put_task_struct(task);
+        if (!mm)
+            return -ESRCH;
+
+        down_read(&mm->mmap_lock);
+        {
+            VMA_ITERATOR(vmi, mm, 0);
+            for_each_vma(vmi, vma) {
+                char *p;
+                if (!vma->vm_file)
+                    continue;
+                p = d_path(&vma->vm_file->f_path, path_buf, sizeof(path_buf));
+                if (IS_ERR(p))
+                    continue;
+                if (strstr(p, req.name) != NULL) {
+                    if (base == 0 || vma->vm_start < base)
+                        base = vma->vm_start;
+                    if (vma->vm_end > max_end)
+                        max_end = vma->vm_end;
+                }
+            }
+        }
+        up_read(&mm->mmap_lock);
+        mmput(mm);
+
+        req.base = base;
+        req.size = (base && max_end > base) ? (max_end - base) : 0;
         if (copy_to_user((void __user *)arg, &req, sizeof(req)))
             return -EFAULT;
         return 0;

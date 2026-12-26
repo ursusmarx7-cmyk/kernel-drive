@@ -10,7 +10,7 @@ if [ -f "${MODULE_KO}" ]; then
     insmod "${MODULE_KO}"
     sleep 0.5
     # Allow all users to access (CodmESP runs as root anyway)
-    chmod 666 /dev/kmem_drv
+    chmod 600 /dev/kmem_drv
     echo "[kmem_drv] Loaded successfully" > /dev/kmsg
 else
     echo "[kmem_drv] ERROR: ${MODULE_KO} not found" > /dev/kmsg
